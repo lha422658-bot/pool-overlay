@@ -19,6 +19,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -29,6 +30,8 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class PoolOverlayService : Service() {
@@ -37,19 +40,55 @@ class PoolOverlayService : Service() {
     private lateinit var overlayView: PoolLinesView
     private lateinit var overlayParams: WindowManager.LayoutParams
     private lateinit var controlPanel: LinearLayout
-    private lateinit var modeButton: TextView
+    private lateinit var autoButton: TextView
     private lateinit var scanButton: TextView
+    private lateinit var modeButton: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var scanThread: HandlerThread? = null
+    private var scanHandler: Handler? = null
+
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var captureWidth = 0
+    private var captureHeight = 0
+
     private var hasProjection = false
     private var isEditMode = false
+    private var isAutoScan = false
+    private val isProcessingFrame = AtomicBoolean(false)
+
+    private val scanIntervalMs = 350L
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            mainHandler.post {
+                isAutoScan = false
+                updateAutoButtonUi()
+                hasProjection = false
+                releaseCaptureSession()
+                mediaProjection = null
+            }
+        }
+    }
+
+    private val autoScanRunnable = object : Runnable {
+        override fun run() {
+            if (!isAutoScan) return
+            if (!isEditMode && hasProjection) {
+                triggerFrameAnalysis()
+            }
+            mainHandler.postDelayed(this, scanIntervalMs)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         startForegroundWithNotification(withProjection = false)
+
+        scanThread = HandlerThread("PoolOverlayScanThread").apply { start() }
+        scanHandler = Handler(scanThread!!.looper)
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
@@ -101,10 +140,20 @@ class PoolOverlayService : Service() {
         }
 
         if (resultCode == Activity.RESULT_OK && data != null && mediaProjection == null) {
-            startForegroundWithNotification(withProjection = true)
-            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = manager.getMediaProjection(resultCode, data)
-            hasProjection = mediaProjection != null
+            try {
+                startForegroundWithNotification(withProjection = true)
+                val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val projection = manager.getMediaProjection(resultCode, data)
+                if (projection != null) {
+                    projection.registerCallback(projectionCallback, mainHandler)
+                    mediaProjection = projection
+                    hasProjection = true
+                    ensureCaptureSession()
+                }
+            } catch (_: Exception) {
+                hasProjection = false
+                Toast.makeText(this, "Захват экрана недоступен", Toast.LENGTH_SHORT).show()
+            }
         }
 
         return START_NOT_STICKY
@@ -126,15 +175,23 @@ class PoolOverlayService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = bg
-            setPadding(18, 10, 14, 10)
+            setPadding(16, 10, 12, 10)
             gravity = Gravity.CENTER_VERTICAL
+        }
+
+        autoButton = TextView(this).apply {
+            text = "AUTO"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(14, 8, 12, 8)
+            setOnClickListener { toggleAutoScan() }
         }
 
         scanButton = TextView(this).apply {
             text = "SCAN"
             setTextColor(Color.rgb(0, 255, 180))
             textSize = 13f
-            setPadding(16, 8, 14, 8)
+            setPadding(12, 8, 12, 8)
             setOnClickListener { scanCueBallOnce() }
         }
 
@@ -142,7 +199,7 @@ class PoolOverlayService : Service() {
             text = "LOCK"
             setTextColor(Color.WHITE)
             textSize = 13f
-            setPadding(14, 8, 14, 8)
+            setPadding(12, 8, 12, 8)
             setOnClickListener { toggleEditMode() }
         }
 
@@ -150,93 +207,178 @@ class PoolOverlayService : Service() {
             text = "✕"
             setTextColor(Color.rgb(255, 110, 110))
             textSize = 14f
-            setPadding(14, 8, 12, 8)
+            setPadding(12, 8, 10, 8)
             setOnClickListener { stopSelf() }
         }
 
+        container.addView(autoButton)
         container.addView(scanButton)
         container.addView(modeButton)
         container.addView(closeButton)
         return container
     }
 
-    private fun scanCueBallOnce() {
-        val projection = mediaProjection
-        if (!hasProjection || projection == null) {
+    private fun toggleAutoScan() {
+        if (!hasProjection || mediaProjection == null) {
             Toast.makeText(this, "Нет доступа к захвату экрана", Toast.LENGTH_SHORT).show()
             return
         }
 
-        releaseCapture()
+        isAutoScan = !isAutoScan
+        updateAutoButtonUi()
 
+        mainHandler.removeCallbacks(autoScanRunnable)
+        if (isAutoScan) {
+            ensureCaptureSession()
+            mainHandler.post(autoScanRunnable)
+            Toast.makeText(this, "Автопоиск включён", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Автопоиск выключен", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun updateAutoButtonUi() {
+        autoButton.text = if (isAutoScan) "AUTO ON" else "AUTO"
+        autoButton.setTextColor(
+            if (isAutoScan) Color.rgb(0, 255, 180) else Color.WHITE
+        )
+    }
+
+    private fun ensureCaptureSession(): Boolean {
+        val projection = mediaProjection ?: return false
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
+        val width = metrics.widthPixels.coerceAtLeast(1)
+        val height = metrics.heightPixels.coerceAtLeast(1)
         val density = metrics.densityDpi
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader = reader
+        if (virtualDisplay != null && imageReader != null && width == captureWidth && height == captureHeight) {
+            return true
+        }
 
-        val display = projection.createVirtualDisplay(
-            "PoolOverlayCapture",
-            width,
-            height,
-            density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            mainHandler
-        )
-        virtualDisplay = display
+        releaseCaptureSession()
 
-        // Скрываем панель и оверлей на момент снимка, чтобы не мешали поиску белого шара
-        controlPanel.visibility = View.INVISIBLE
-        overlayView.visibility = View.INVISIBLE
+        return try {
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val display = projection.createVirtualDisplay(
+                "PoolOverlayCapture",
+                width,
+                height,
+                density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                scanHandler
+            )
+            imageReader = reader
+            virtualDisplay = display
+            captureWidth = width
+            captureHeight = height
+            true
+        } catch (_: Exception) {
+            releaseCaptureSession()
+            false
+        }
+    }
 
-        mainHandler.postDelayed({
+    private fun scanCueBallOnce() {
+        if (!hasProjection || mediaProjection == null) {
+            Toast.makeText(this, "Нет доступа к захвату экрана", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!ensureCaptureSession()) {
+            Toast.makeText(this, "Ошибка создания захвата", Toast.LENGTH_SHORT).show()
+            return
+        }
+        triggerFrameAnalysis(showFeedback = true)
+    }
+
+    private fun triggerFrameAnalysis(showFeedback: Boolean = false) {
+        if (!isProcessingFrame.compareAndSet(false, true)) return
+        val reader = imageReader
+        val worker = scanHandler
+        if (reader == null || worker == null) {
+            isProcessingFrame.set(false)
+            return
+        }
+
+        worker.post {
             try {
                 val image = reader.acquireLatestImage()
                 if (image == null) {
-                    Toast.makeText(this, "Кадр не получен, повтори SCAN", Toast.LENGTH_SHORT).show()
-                    return@postDelayed
+                    if (showFeedback) {
+                        mainHandler.post {
+                            Toast.makeText(this, "Кадр не получен, повтори SCAN", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    return@post
                 }
 
-                val bitmap = imageToBitmap(image, width, height)
-                image.close()
+                val bitmap = try {
+                    imageToBitmap(image, captureWidth, captureHeight)
+                } finally {
+                    image.close()
+                }
 
                 val found = detectCueBall(bitmap)
                 bitmap.recycle()
 
                 if (found != null) {
-                    overlayView.cuePos.set(found.x, found.y)
-                    overlayView.invalidate()
-                    Toast.makeText(this, "Биток найден", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "Биток не найден, подстрой в EDIT", Toast.LENGTH_SHORT).show()
+                    mainHandler.post {
+                        if (!isEditMode) {
+                            overlayView.cuePos.set(found.x, found.y)
+                            overlayView.invalidate()
+                        }
+                        if (showFeedback) {
+                            Toast.makeText(this, "Биток найден", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else if (showFeedback) {
+                    mainHandler.post {
+                        Toast.makeText(this, "Биток не найден, подстрой в EDIT", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (_: Exception) {
+                if (showFeedback) {
+                    mainHandler.post {
+                        Toast.makeText(this, "Сбой чтения кадра", Toast.LENGTH_SHORT).show()
+                    }
                 }
             } finally {
-                overlayView.visibility = View.VISIBLE
-                controlPanel.visibility = View.VISIBLE
-                releaseCapture()
+                isProcessingFrame.set(false)
             }
-        }, 140L)
+        }
     }
 
     private fun imageToBitmap(image: android.media.Image, width: Int, height: Int): Bitmap {
         val plane = image.planes[0]
         val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
+        val pixelStride = plane.pixelStride.coerceAtLeast(1)
         val buffer = plane.buffer
+        buffer.rewind()
 
-        val raw = Bitmap.createBitmap(rowStride / pixelStride, height, Bitmap.Config.ARGB_8888)
-        raw.copyPixelsFromBuffer(buffer)
+        val rowWidth = (rowStride / pixelStride).coerceAtLeast(width)
+        val raw = Bitmap.createBitmap(rowWidth, height, Bitmap.Config.ARGB_8888)
+        val neededBytes = rowWidth * height * 4
+        if (buffer.remaining() >= neededBytes) {
+            raw.copyPixelsFromBuffer(buffer)
+        } else {
+            val safeBytes = ByteArray(buffer.remaining().coerceAtMost(neededBytes))
+            buffer.get(safeBytes)
+            raw.copyPixelsFromBuffer(ByteBuffer.wrap(safeBytes))
+        }
 
-        return if (raw.width == width) {
+        return if (raw.width == width && raw.height == height) {
             raw
         } else {
-            val cropped = Bitmap.createBitmap(raw, 0, 0, width, height)
+            val cropped = Bitmap.createBitmap(
+                raw,
+                0,
+                0,
+                width.coerceAtMost(raw.width),
+                height.coerceAtMost(raw.height)
+            )
             raw.recycle()
             cropped
         }
@@ -249,7 +391,7 @@ class PoolOverlayService : Service() {
         val top = rect.top.toInt().coerceIn(0, bitmap.height - 1)
         val bottom = rect.bottom.toInt().coerceIn(top + 1, bitmap.height)
 
-        val step = 6
+        val step = 8
         var sumX = 0L
         var sumY = 0L
         var count = 0
@@ -274,11 +416,20 @@ class PoolOverlayService : Service() {
         return PointF(sumX.toFloat() / count, sumY.toFloat() / count)
     }
 
-    private fun releaseCapture() {
-        virtualDisplay?.release()
+    private fun releaseCaptureSession() {
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
         virtualDisplay = null
-        imageReader?.close()
+
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
         imageReader = null
+        captureWidth = 0
+        captureHeight = 0
     }
 
     private fun toggleEditMode() {
@@ -349,7 +500,7 @@ class PoolOverlayService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val type = if (withProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val type = if (withProjection) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
@@ -365,9 +516,19 @@ class PoolOverlayService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isAutoScan = false
         mainHandler.removeCallbacksAndMessages(null)
-        releaseCapture()
-        mediaProjection?.stop()
+        scanHandler?.removeCallbacksAndMessages(null)
+        scanThread?.quitSafely()
+        scanThread = null
+        scanHandler = null
+
+        releaseCaptureSession()
+        try {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
         mediaProjection = null
 
         if (::controlPanel.isInitialized) {
